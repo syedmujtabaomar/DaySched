@@ -10,6 +10,16 @@
      ------------------------------------------------------------------------ */
   const STORAGE_KEY = 'daysched.state.v1';
   const ESTIMATE_MINUTES_PER_TASK = 45;
+  const POMODORO_DEFAULT_STUDY = 25;
+  const POMODORO_DEFAULT_BREAK = 5;
+  const POMODORO_MIN_MINUTES = 1;
+  const POMODORO_MAX_MINUTES = 240;
+  const MAX_REMINDERS = 40;
+  const CLOCK_TABS = [
+    { id: 'stopwatch', label: 'Stopwatch' },
+    { id: 'pomodoro', label: 'Pomodoro' },
+    { id: 'reminders', label: 'Reminders' }
+  ];
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -265,7 +275,85 @@
       theme: 'dark',
       profile: { name: '' },
       preferences: { showDescriptions: false, confirmDelete: true },
+      clock: createDefaultClock(),
       days: createSeedDays(new Date())
+    };
+  }
+
+  function clampWholeMinutes(value, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(POMODORO_MAX_MINUTES, Math.max(POMODORO_MIN_MINUTES, Math.round(number)));
+  }
+
+  function createDefaultClock() {
+    return {
+      tab: 'stopwatch',
+      stopwatch: { running: false, elapsedMs: 0, startedAt: null },
+      pomodoro: {
+        mode: 'study',
+        running: false,
+        remainingMs: POMODORO_DEFAULT_STUDY * 60000,
+        endsAt: null,
+        studyMin: POMODORO_DEFAULT_STUDY,
+        breakMin: POMODORO_DEFAULT_BREAK
+      },
+      reminders: []
+    };
+  }
+
+  function normalizeClock(raw) {
+    const fallback = createDefaultClock();
+    if (!raw || typeof raw !== 'object') return fallback;
+
+    const rawStopwatch = raw.stopwatch && typeof raw.stopwatch === 'object' ? raw.stopwatch : {};
+    const elapsedValue = Number(rawStopwatch.elapsedMs);
+    const elapsedMs = Number.isFinite(elapsedValue) ? Math.max(0, elapsedValue) : 0;
+    const startedValue = Number(rawStopwatch.startedAt);
+    const stopwatchRunning = Boolean(rawStopwatch.running) && rawStopwatch.startedAt != null && Number.isFinite(startedValue);
+
+    const rawPomodoro = raw.pomodoro && typeof raw.pomodoro === 'object' ? raw.pomodoro : {};
+    const studyMin = clampWholeMinutes(rawPomodoro.studyMin, POMODORO_DEFAULT_STUDY);
+    const breakMin = clampWholeMinutes(rawPomodoro.breakMin, POMODORO_DEFAULT_BREAK);
+    const mode = rawPomodoro.mode === 'break' ? 'break' : 'study';
+    const durationMs = (mode === 'study' ? studyMin : breakMin) * 60000;
+    const remainingValue = Number(rawPomodoro.remainingMs);
+    const endsValue = Number(rawPomodoro.endsAt);
+    const pomodoroRunning = Boolean(rawPomodoro.running) && rawPomodoro.endsAt != null && Number.isFinite(endsValue);
+    let remainingMs = Number.isFinite(remainingValue) ? Math.max(0, remainingValue) : durationMs;
+    if (!pomodoroRunning && remainingMs <= 0) remainingMs = durationMs;
+
+    const reminders = Array.isArray(raw.reminders) ? raw.reminders.map((reminder) => {
+      if (!reminder || typeof reminder !== 'object') return null;
+      const text = String(reminder.text || '').trim().slice(0, 80);
+      const dueAt = Number(reminder.dueAt);
+      if (!text || !Number.isFinite(dueAt) || dueAt <= 0) return null;
+      return {
+        id: String(reminder.id || uid('reminder')),
+        text,
+        dueAt,
+        notified: Boolean(reminder.notified)
+      };
+    }).filter(Boolean).sort((a, b) => a.dueAt - b.dueAt).slice(0, MAX_REMINDERS) : [];
+
+    const tab = CLOCK_TABS.some((item) => item.id === raw.tab) ? raw.tab : 'stopwatch';
+
+    return {
+      tab,
+      stopwatch: {
+        running: stopwatchRunning,
+        elapsedMs,
+        startedAt: stopwatchRunning ? startedValue : null
+      },
+      pomodoro: {
+        mode,
+        running: pomodoroRunning,
+        remainingMs,
+        endsAt: pomodoroRunning ? endsValue : null,
+        studyMin,
+        breakMin
+      },
+      reminders
     };
   }
 
@@ -311,6 +399,7 @@
         showDescriptions: Boolean(raw.preferences && raw.preferences.showDescriptions),
         confirmDelete: !(raw.preferences && raw.preferences.confirmDelete === false)
       },
+      clock: normalizeClock(raw.clock),
       days
     };
   }
@@ -360,7 +449,8 @@
     search: '',
     animate: false,
     restoreSearchFocus: false,
-    refocusSelector: null
+    refocusSelector: null,
+    clockCustomOpen: false
   };
 
   let modalState = null;
@@ -468,6 +558,99 @@
   }
 
   /* ------------------------------------------------------------------------
+     Clock helpers
+     ------------------------------------------------------------------------ */
+  let lastReminderTickSecond = -1;
+  let clockLoopId = null;
+
+  function formatClockNow(date = new Date()) {
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+
+  function formatStopwatch(ms) {
+    const totalTenths = Math.floor(Math.max(0, ms) / 100);
+    const tenths = totalTenths % 10;
+    const totalSeconds = Math.floor(totalTenths / 10);
+    const seconds = totalSeconds % 60;
+    const minutes = Math.floor(totalSeconds / 60);
+    return `${String(minutes).padStart(2, '0')}:${pad2(seconds)}.${tenths}`;
+  }
+
+  function formatPomodoro(ms) {
+    const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, '0')}:${pad2(seconds)}`;
+  }
+
+  function stopwatchElapsedMs(now = Date.now()) {
+    const stopwatch = state.clock.stopwatch;
+    const runningPart = stopwatch.running && Number.isFinite(stopwatch.startedAt)
+      ? Math.max(0, now - stopwatch.startedAt)
+      : 0;
+    return Math.max(0, stopwatch.elapsedMs + runningPart);
+  }
+
+  function pomodoroDurationMs(mode = state.clock.pomodoro.mode) {
+    const pomodoro = state.clock.pomodoro;
+    return (mode === 'study' ? pomodoro.studyMin : pomodoro.breakMin) * 60000;
+  }
+
+  function pomodoroRemainingMs(now = Date.now()) {
+    const pomodoro = state.clock.pomodoro;
+    if (pomodoro.running && Number.isFinite(pomodoro.endsAt)) {
+      return Math.max(0, pomodoro.endsAt - now);
+    }
+    const duration = pomodoroDurationMs();
+    return Math.min(duration, Math.max(0, pomodoro.remainingMs));
+  }
+
+  function pomodoroProgress(now = Date.now()) {
+    const duration = pomodoroDurationMs();
+    if (!duration) return 0;
+    const remaining = pomodoroRemainingMs(now);
+    return Math.min(100, Math.max(0, ((duration - remaining) / duration) * 100));
+  }
+
+  function suggestedReminderTime(now = new Date()) {
+    const next = new Date(now.getTime() + 15 * 60000);
+    next.setSeconds(0, 0);
+    next.setMinutes(Math.ceil(next.getMinutes() / 5) * 5);
+    return formatClockNow(next);
+  }
+
+  function reminderDueAt(timeValue, now = new Date()) {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(String(timeValue || '').trim());
+    if (!match) return null;
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+    const due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, minutes, 0, 0);
+    if (due.getTime() <= now.getTime()) due.setDate(due.getDate() + 1);
+    return due.getTime();
+  }
+
+  function formatReminderWhen(reminder, now = Date.now()) {
+    const due = new Date(reminder.dueAt);
+    const time = formatClockNow(due);
+    const diff = reminder.dueAt - now;
+    if (diff <= 0) return `${time} · Due now`;
+
+    const today = new Date(now);
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    const dueStart = new Date(due.getFullYear(), due.getMonth(), due.getDate()).getTime();
+    const dayDiff = Math.round((dueStart - todayStart) / 86400000);
+    if (dayDiff === 1) return `${time} · Tomorrow`;
+    if (dayDiff > 1) return `${time} · ${due.getDate()} ${MONTHS_SHORT[due.getMonth()]}`;
+
+    const diffMinutes = Math.max(1, Math.round(diff / 60000));
+    if (diffMinutes < 60) return `${time} · in ${diffMinutes} min`;
+    const hours = Math.floor(diffMinutes / 60);
+    const minutes = diffMinutes % 60;
+    return `${time} · in ${hours}h${minutes ? ` ${minutes}m` : ''}`;
+  }
+
+  /* ------------------------------------------------------------------------
      Shared components
      ------------------------------------------------------------------------ */
   function Ambient() {
@@ -514,6 +697,143 @@
       </section>`;
   }
 
+  function StopwatchPanel(now) {
+    const running = state.clock.stopwatch.running;
+    const elapsed = stopwatchElapsedMs(now);
+    const label = running ? 'Pause' : (elapsed > 0 ? 'Resume' : 'Start');
+    return `
+      <div class="clock-panel" role="region" aria-label="Stopwatch">
+        <div class="clock-readout" data-stopwatch-display aria-label="Stopwatch time">${formatStopwatch(elapsed)}</div>
+        <div class="clock-actions">
+          <button type="button" class="clock-btn clock-btn--primary" data-action="stopwatch-toggle" aria-label="${label} stopwatch">
+            ${icon(running ? 'pause' : 'play')}<span>${label}</span>
+          </button>
+          <button type="button" class="clock-btn" data-action="stopwatch-reset" aria-label="Reset stopwatch"${!running && elapsed === 0 ? ' disabled' : ''}>
+            ${icon('rotate-ccw')}<span>Reset</span>
+          </button>
+        </div>
+      </div>`;
+  }
+
+  function PomodoroCustomForm() {
+    const pomodoro = state.clock.pomodoro;
+    return `
+      <form class="pomo-custom-form" data-clock-form="pomodoro-custom" novalidate>
+        <div class="pomo-custom-fields">
+          <label class="clock-mini-field">
+            <span>Study min</span>
+            <input class="clock-mini-input" type="number" inputmode="numeric" min="${POMODORO_MIN_MINUTES}" max="${POMODORO_MAX_MINUTES}" step="1" name="studyMinutes" value="${pomodoro.studyMin}" data-clock-field="study-minutes" autocomplete="off">
+          </label>
+          <label class="clock-mini-field">
+            <span>Break min</span>
+            <input class="clock-mini-input" type="number" inputmode="numeric" min="${POMODORO_MIN_MINUTES}" max="${POMODORO_MAX_MINUTES}" step="1" name="breakMinutes" value="${pomodoro.breakMin}" data-clock-field="break-minutes" autocomplete="off">
+          </label>
+        </div>
+        <p class="form-error clock-error" role="alert" hidden></p>
+        <div class="clock-custom-actions">
+          <button type="button" class="clock-btn clock-btn--sm" data-action="pomodoro-custom-cancel">Cancel</button>
+          <button type="submit" class="clock-btn clock-btn--primary clock-btn--sm">Save times</button>
+        </div>
+        <p class="clock-custom-hint">Saving pauses the timer and resets this session.</p>
+      </form>`;
+  }
+
+  function PomodoroPanel(now) {
+    const pomodoro = state.clock.pomodoro;
+    const duration = pomodoroDurationMs();
+    const remaining = pomodoroRemainingMs(now);
+    const progress = pomodoroProgress(now);
+    const actionLabel = pomodoro.running ? 'Pause' : (remaining < duration ? 'Resume' : 'Start');
+    return `
+      <div class="clock-panel" role="region" aria-label="Pomodoro timer">
+        <div class="pomo-modes" role="group" aria-label="Pomodoro mode">
+          <button type="button" class="pomo-mode${pomodoro.mode === 'study' ? ' is-active' : ''}" data-action="pomodoro-mode" data-mode="study" aria-pressed="${pomodoro.mode === 'study' ? 'true' : 'false'}">
+            <span class="pomo-mode-name">Study</span><span class="pomo-mode-time">${pomodoro.studyMin}m</span>
+          </button>
+          <button type="button" class="pomo-mode${pomodoro.mode === 'break' ? ' is-active' : ''}" data-action="pomodoro-mode" data-mode="break" aria-pressed="${pomodoro.mode === 'break' ? 'true' : 'false'}">
+            <span class="pomo-mode-name">Break</span><span class="pomo-mode-time">${pomodoro.breakMin}m</span>
+          </button>
+        </div>
+        ${ui.clockCustomOpen ? PomodoroCustomForm() : `
+          <div class="clock-readout clock-readout--pomo${pomodoro.mode === 'break' ? ' is-break' : ''}" data-pomodoro-display aria-label="Pomodoro time remaining">${formatPomodoro(remaining)}</div>
+          <div class="clock-progress" role="progressbar" aria-label="${pomodoro.mode === 'study' ? 'Study' : 'Break'} timer progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}" data-pomodoro-progress>
+            <span data-pomodoro-bar style="width:${progress}%"></span>
+          </div>
+          <div class="clock-actions">
+            <button type="button" class="clock-btn clock-btn--primary" data-action="pomodoro-toggle" aria-label="${actionLabel} ${pomodoro.mode === 'study' ? 'study' : 'break'} timer">
+              ${icon(pomodoro.running ? 'pause' : 'play')}<span>${actionLabel}</span>
+            </button>
+            <button type="button" class="clock-btn" data-action="pomodoro-reset" aria-label="Reset timer">
+              ${icon('rotate-ccw')}<span>Reset</span>
+            </button>
+          </div>
+          <button type="button" class="clock-custom-btn" data-action="pomodoro-custom" aria-label="Set custom study and break times">
+            ${icon('sliders-horizontal')}<span>Custom times</span><span class="clock-custom-value">${pomodoro.studyMin}/${pomodoro.breakMin}m</span>
+          </button>`}
+      </div>`;
+  }
+
+  function RemindersPanel(now) {
+    const defaultTime = suggestedReminderTime(new Date(now));
+    const reminders = state.clock.reminders;
+    return `
+      <div class="clock-panel" role="region" aria-label="Reminders">
+        <form class="reminder-form" data-clock-form="reminder" novalidate>
+          <input class="reminder-input" type="text" name="reminderText" maxlength="80" placeholder="Remind me to..." autocomplete="off" spellcheck="false" aria-label="Reminder text" data-clock-field="reminder-text">
+          <div class="reminder-form-row">
+            <input class="reminder-time" type="time" name="reminderTime" value="${defaultTime}" aria-label="Reminder time" data-clock-field="reminder-time">
+            <button type="submit" class="clock-btn clock-btn--primary clock-btn--sm reminder-add">${icon('plus')}<span>Add</span></button>
+          </div>
+          <p class="form-error clock-error" role="alert" hidden></p>
+        </form>
+        <div class="reminder-list">
+          ${reminders.length ? reminders.map((reminder) => {
+            const due = reminder.dueAt <= now;
+            return `<div class="reminder-row${due ? ' is-due' : ''}" data-reminder-id="${esc(reminder.id)}">
+              <span class="reminder-dot" aria-hidden="true"></span>
+              <div class="reminder-copy">
+                <span class="reminder-text" title="${esc(reminder.text)}">${esc(reminder.text)}</span>
+                <span class="reminder-when">${esc(formatReminderWhen(reminder, now))}</span>
+              </div>
+              <button type="button" class="reminder-done" data-action="reminder-done" data-reminder-id="${esc(reminder.id)}" aria-label="Mark reminder as done: ${esc(reminder.text)}" title="Mark as done">${icon('check')}</button>
+              <button type="button" class="reminder-remove" data-action="reminder-delete" data-reminder-id="${esc(reminder.id)}" aria-label="Delete reminder: ${esc(reminder.text)}" title="Delete reminder">${icon('x')}</button>
+            </div>`;
+          }).join('') : `<p class="reminder-empty">${icon('bell')}<span>No reminders yet. Add one above.</span></p>`}
+        </div>
+      </div>`;
+  }
+
+  function ClockTools(inModal = false) {
+    const now = Date.now();
+    const tab = state.clock.tab;
+    return `
+      <div class="clock-tools${inModal ? ' clock-tools--modal' : ''}">
+        ${inModal ? '' : `<div class="clock-head">
+          <div class="clock-heading"><span class="clock-live-dot" aria-hidden="true"></span><span class="mini-label">CLOCK</span></div>
+          <span class="clock-now" data-clock-now aria-label="Current time">${formatClockNow(new Date(now))}</span>
+        </div>`}
+        <div class="clock-tabs" role="group" aria-label="Clock tools">
+          ${CLOCK_TABS.map((item) => {
+            const active = item.id === tab;
+            return `<button type="button" class="clock-tab${active ? ' is-active' : ''}" data-action="clock-tab" data-clock-tab="${item.id}" aria-pressed="${active ? 'true' : 'false'}" title="${item.label}">${item.label}</button>`;
+          }).join('')}
+        </div>
+        ${tab === 'pomodoro' ? PomodoroPanel(now) : tab === 'reminders' ? RemindersPanel(now) : StopwatchPanel(now)}
+      </div>`;
+  }
+
+  function ClockSection() {
+    return `<section class="clock-section" aria-label="Clock, timers and reminders">${ClockTools(false)}</section>`;
+  }
+
+  function ClockTrigger() {
+    const reminderCount = state.clock.reminders.length;
+    const label = `Open clock tools${reminderCount ? `, ${reminderCount} ${reminderCount === 1 ? 'reminder' : 'reminders'} saved` : ''}`;
+    return `<button type="button" class="icon-btn clock-trigger" data-action="open-clock" aria-label="${label}" title="Clock, timers and reminders">
+      ${icon('timer')}${reminderCount ? '<span class="clock-trigger-dot" aria-hidden="true"></span>' : ''}
+    </button>`;
+  }
+
   function Sidebar(view, stats) {
     return `
       <aside class="sidebar" aria-label="DaySched sidebar">
@@ -533,6 +853,11 @@
               </a>`;
             }).join('')}
           </nav>
+          ${ClockSection()}
+          <button type="button" class="rail-clock" data-action="open-clock" aria-label="Open clock tools" title="Clock, timers and reminders">
+            ${icon('timer')}
+            <span class="rail-clock-time" data-clock-now>${formatClockNow()}</span>
+          </button>
         </div>
 
         <div class="sidebar-bottom">
@@ -563,7 +888,10 @@
           <span class="brand-mark brand-mark--sm">${icon('calendar-days')}</span>
           <span class="brand-name">DaySched<span class="brand-dot">.</span></span>
         </a>
-        ${TopActions()}
+        <div class="mobile-topbar-actions">
+          ${ClockTrigger()}
+          ${TopActions()}
+        </div>
       </header>`;
   }
 
@@ -1331,11 +1659,32 @@
       </div>`;
   }
 
+  function ClockModalContent() {
+    if (!modalState || modalState.type !== 'clock') return '';
+    return `
+      <div class="modal-layer" data-modal-layer>
+        <div class="modal-backdrop" data-modal-backdrop></div>
+        <div class="modal-card modal-card--clock" role="dialog" aria-modal="true" aria-labelledby="clock-modal-title">
+          <div class="modal-head">
+            <span class="modal-glyph">${icon('timer')}</span>
+            <div class="modal-heading">
+              <span class="mini-label">CLOCK</span>
+              <h2 class="modal-title" id="clock-modal-title">Clock tools</h2>
+            </div>
+            <span class="clock-modal-time" data-clock-now aria-label="Current time">${formatClockNow()}</span>
+            <button type="button" class="modal-close" data-action="close-modal" aria-label="Close clock tools">${icon('x')}</button>
+          </div>
+          ${ClockTools(true)}
+        </div>
+      </div>`;
+  }
+
   function renderModalContent() {
     if (!modalState) return '';
     if (modalState.type === 'task') return AddTaskModal();
     if (modalState.type === 'day') return DayModalContent();
     if (modalState.type === 'calendar') return CalendarModalContent();
+    if (modalState.type === 'clock') return ClockModalContent();
     return '';
   }
 
@@ -1408,6 +1757,10 @@
 
   function openCalendarModal() {
     openModal({ type: 'calendar', monthOffset: 0 });
+  }
+
+  function openClockModal() {
+    openModal({ type: 'clock', focusSelector: '.clock-tab.is-active' });
   }
 
   function renderConfirm() {
@@ -1800,6 +2153,281 @@
   }
 
   /* ------------------------------------------------------------------------
+     Clock actions and ticker
+     ------------------------------------------------------------------------ */
+  function refreshClockUi(focusSelector = null) {
+    ui.refocusSelector = focusSelector;
+    renderApp();
+    if (modalState && modalState.type === 'clock') {
+      modalState.focusSelector = focusSelector;
+      renderModal();
+    }
+    updateClockDisplays(Date.now());
+  }
+
+  function setClockTab(tab) {
+    if (!CLOCK_TABS.some((item) => item.id === tab)) return;
+    ui.clockCustomOpen = false;
+    state.clock.tab = tab;
+    saveState();
+    refreshClockUi(`[data-action="clock-tab"][data-clock-tab="${tab}"]`);
+  }
+
+  function toggleStopwatch() {
+    const now = Date.now();
+    const stopwatch = state.clock.stopwatch;
+    if (stopwatch.running) {
+      stopwatch.elapsedMs = stopwatchElapsedMs(now);
+      stopwatch.running = false;
+      stopwatch.startedAt = null;
+    } else {
+      stopwatch.startedAt = now;
+      stopwatch.running = true;
+    }
+    saveState();
+    refreshClockUi('[data-action="stopwatch-toggle"]');
+  }
+
+  function resetStopwatch() {
+    const stopwatch = state.clock.stopwatch;
+    stopwatch.running = false;
+    stopwatch.elapsedMs = 0;
+    stopwatch.startedAt = null;
+    saveState();
+    refreshClockUi('[data-action="stopwatch-toggle"]');
+  }
+
+  function togglePomodoro() {
+    const now = Date.now();
+    const pomodoro = state.clock.pomodoro;
+    if (pomodoro.running) {
+      const remaining = pomodoroRemainingMs(now);
+      if (remaining <= 0) {
+        completePomodoroPhase(now);
+        return;
+      }
+      pomodoro.remainingMs = remaining;
+      pomodoro.running = false;
+      pomodoro.endsAt = null;
+    } else {
+      if (!(pomodoro.remainingMs > 0)) pomodoro.remainingMs = pomodoroDurationMs();
+      pomodoro.endsAt = now + pomodoro.remainingMs;
+      pomodoro.running = true;
+    }
+    saveState();
+    refreshClockUi('[data-action="pomodoro-toggle"]');
+  }
+
+  function resetPomodoro() {
+    const pomodoro = state.clock.pomodoro;
+    pomodoro.running = false;
+    pomodoro.endsAt = null;
+    pomodoro.remainingMs = pomodoroDurationMs();
+    saveState();
+    refreshClockUi('[data-action="pomodoro-toggle"]');
+  }
+
+  function setPomodoroMode(mode) {
+    if (mode !== 'study' && mode !== 'break') return;
+    const pomodoro = state.clock.pomodoro;
+    ui.clockCustomOpen = false;
+    pomodoro.mode = mode;
+    pomodoro.running = false;
+    pomodoro.endsAt = null;
+    pomodoro.remainingMs = pomodoroDurationMs(mode);
+    saveState();
+    refreshClockUi(`[data-action="pomodoro-mode"][data-mode="${mode}"]`);
+  }
+
+  function openPomodoroCustom() {
+    const now = Date.now();
+    const pomodoro = state.clock.pomodoro;
+    if (pomodoro.running) {
+      pomodoro.remainingMs = pomodoroRemainingMs(now);
+      pomodoro.running = false;
+      pomodoro.endsAt = null;
+    }
+    state.clock.tab = 'pomodoro';
+    ui.clockCustomOpen = true;
+    saveState();
+    refreshClockUi('[data-clock-field="study-minutes"]');
+  }
+
+  function cancelPomodoroCustom() {
+    ui.clockCustomOpen = false;
+    refreshClockUi('[data-action="pomodoro-custom"]');
+  }
+
+  function handlePomodoroCustomSubmit(form) {
+    const studyInput = form.querySelector('[name="studyMinutes"]');
+    const breakInput = form.querySelector('[name="breakMinutes"]');
+    const errorElement = form.querySelector('.form-error');
+    const studyValue = String(studyInput ? studyInput.value : '').trim();
+    const breakValue = String(breakInput ? breakInput.value : '').trim();
+    const study = Number(studyValue);
+    const breakTime = Number(breakValue);
+
+    if (!studyValue || !Number.isInteger(study) || study < POMODORO_MIN_MINUTES || study > POMODORO_MAX_MINUTES) {
+      showFormError(errorElement, `Study time must be a whole number from ${POMODORO_MIN_MINUTES} to ${POMODORO_MAX_MINUTES} minutes.`, '[name="studyMinutes"]');
+      return;
+    }
+    if (!breakValue || !Number.isInteger(breakTime) || breakTime < POMODORO_MIN_MINUTES || breakTime > POMODORO_MAX_MINUTES) {
+      showFormError(errorElement, `Break time must be a whole number from ${POMODORO_MIN_MINUTES} to ${POMODORO_MAX_MINUTES} minutes.`, '[name="breakMinutes"]');
+      return;
+    }
+
+    const pomodoro = state.clock.pomodoro;
+    pomodoro.studyMin = study;
+    pomodoro.breakMin = breakTime;
+    pomodoro.running = false;
+    pomodoro.endsAt = null;
+    pomodoro.remainingMs = pomodoroDurationMs(pomodoro.mode);
+    ui.clockCustomOpen = false;
+    saveState();
+    refreshClockUi('[data-action="pomodoro-custom"]');
+    showToast(`Timer set: ${study} min study, ${breakTime} min break`);
+  }
+
+  function handleReminderSubmit(form) {
+    const textInput = form.querySelector('[data-clock-field="reminder-text"]');
+    const timeInput = form.querySelector('[data-clock-field="reminder-time"]');
+    const errorElement = form.querySelector('.form-error');
+    const text = String(textInput ? textInput.value : '').trim().slice(0, 80);
+    const time = String(timeInput ? timeInput.value : '').trim();
+    if (!text) {
+      showFormError(errorElement, 'Write what you want to be reminded about.', '[data-clock-field="reminder-text"]');
+      return;
+    }
+    const dueAt = reminderDueAt(time);
+    if (dueAt == null) {
+      showFormError(errorElement, 'Choose a valid reminder time.', '[data-clock-field="reminder-time"]');
+      return;
+    }
+    state.clock.reminders.push({
+      id: uid('reminder'),
+      text,
+      dueAt,
+      notified: false
+    });
+    state.clock.reminders.sort((a, b) => a.dueAt - b.dueAt);
+    if (state.clock.reminders.length > MAX_REMINDERS) state.clock.reminders = state.clock.reminders.slice(0, MAX_REMINDERS);
+    state.clock.tab = 'reminders';
+    saveState();
+    refreshClockUi('[data-clock-field="reminder-text"]');
+    showToast(`Reminder set for ${formatClockNow(new Date(dueAt))}`);
+  }
+
+  function removeReminder(reminderId, mode = 'done') {
+    const index = state.clock.reminders.findIndex((reminder) => reminder.id === reminderId);
+    if (index < 0) return;
+    state.clock.reminders.splice(index, 1);
+    saveState();
+    refreshClockUi('[data-clock-field="reminder-text"]');
+    showToast(mode === 'delete' ? 'Reminder deleted' : 'Reminder marked done');
+  }
+
+  function updateClockDisplays(now = Date.now()) {
+    const clockNow = formatClockNow(new Date(now));
+    document.querySelectorAll('[data-clock-now]').forEach((element) => {
+      if (element.textContent !== clockNow) element.textContent = clockNow;
+    });
+
+    const stopwatchText = formatStopwatch(stopwatchElapsedMs(now));
+    document.querySelectorAll('[data-stopwatch-display]').forEach((element) => {
+      if (element.textContent !== stopwatchText) element.textContent = stopwatchText;
+    });
+
+    const pomodoro = state.clock.pomodoro;
+    document.querySelectorAll('[data-action="pomodoro-mode"]').forEach((button) => {
+      const active = button.dataset.mode === pomodoro.mode;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    if (!ui.clockCustomOpen) {
+      const remaining = pomodoroRemainingMs(now);
+      const progress = pomodoroProgress(now);
+      const pomodoroText = formatPomodoro(remaining);
+      document.querySelectorAll('[data-pomodoro-display]').forEach((element) => {
+        if (element.textContent !== pomodoroText) element.textContent = pomodoroText;
+        element.classList.toggle('is-break', pomodoro.mode === 'break');
+      });
+      document.querySelectorAll('[data-pomodoro-progress]').forEach((element) => {
+        element.setAttribute('aria-valuenow', String(Math.round(progress)));
+        element.setAttribute('aria-label', `${pomodoro.mode === 'study' ? 'Study' : 'Break'} timer progress`);
+        const bar = element.querySelector('[data-pomodoro-bar]');
+        if (bar) bar.style.width = `${progress}%`;
+      });
+    }
+
+    const tickSecond = Math.floor(now / 1000);
+    if (tickSecond !== lastReminderTickSecond) {
+      lastReminderTickSecond = tickSecond;
+      const reminderMap = new Map(state.clock.reminders.map((reminder) => [reminder.id, reminder]));
+      document.querySelectorAll('.reminder-row[data-reminder-id]').forEach((row) => {
+        const reminder = reminderMap.get(row.dataset.reminderId);
+        if (!reminder) return;
+        row.classList.toggle('is-due', reminder.dueAt <= now);
+        const when = row.querySelector('.reminder-when');
+        if (when) when.textContent = formatReminderWhen(reminder, now);
+      });
+    }
+  }
+
+  function completePomodoroPhase(now) {
+    const pomodoro = state.clock.pomodoro;
+    const finishedMode = pomodoro.mode;
+    const nextMode = finishedMode === 'study' ? 'break' : 'study';
+    pomodoro.mode = nextMode;
+    pomodoro.remainingMs = pomodoroDurationMs(nextMode);
+    pomodoro.running = true;
+    pomodoro.endsAt = now + pomodoro.remainingMs;
+    ui.clockCustomOpen = false;
+    saveState();
+    if (finishedMode === 'study') {
+      showToast(`Study session complete. ${pomodoro.breakMin} min break started.`);
+    } else {
+      showToast(`Break complete. ${pomodoro.studyMin} min study started.`);
+    }
+    updateClockDisplays(now);
+  }
+
+  function checkDueReminders(now) {
+    let changed = false;
+    const due = [];
+    state.clock.reminders.forEach((reminder) => {
+      if (!reminder.notified && reminder.dueAt <= now) {
+        reminder.notified = true;
+        changed = true;
+        due.push(reminder);
+      }
+    });
+    if (!changed) return;
+    saveState();
+    if (due.length === 1) {
+      showToast(`Reminder: ${due[0].text}`);
+    } else if (due.length > 1) {
+      showToast(`${due.length} reminders are due: ${due[0].text}`);
+    }
+  }
+
+  function clockTick() {
+    const now = Date.now();
+    const pomodoro = state.clock.pomodoro;
+    if (pomodoro.running && Number.isFinite(pomodoro.endsAt) && now >= pomodoro.endsAt) {
+      completePomodoroPhase(now);
+    }
+    checkDueReminders(now);
+    updateClockDisplays(now);
+  }
+
+  function startClockLoop() {
+    if (clockLoopId != null) return;
+    updateClockDisplays(Date.now());
+    clockLoopId = window.setInterval(clockTick, 100);
+  }
+
+  /* ------------------------------------------------------------------------
      Navigation helpers
      ------------------------------------------------------------------------ */
   function scrollToDayCard(dayId, highlight = true) {
@@ -1909,6 +2537,50 @@
     switch (action) {
       case 'toggle-theme':
         setTheme(state.theme === 'dark' ? 'light' : 'dark');
+        break;
+
+      case 'open-clock':
+        openClockModal();
+        break;
+
+      case 'clock-tab':
+        setClockTab(actionElement.dataset.clockTab);
+        break;
+
+      case 'stopwatch-toggle':
+        toggleStopwatch();
+        break;
+
+      case 'stopwatch-reset':
+        resetStopwatch();
+        break;
+
+      case 'pomodoro-toggle':
+        togglePomodoro();
+        break;
+
+      case 'pomodoro-reset':
+        resetPomodoro();
+        break;
+
+      case 'pomodoro-mode':
+        setPomodoroMode(actionElement.dataset.mode);
+        break;
+
+      case 'pomodoro-custom':
+        openPomodoroCustom();
+        break;
+
+      case 'pomodoro-custom-cancel':
+        cancelPomodoroCustom();
+        break;
+
+      case 'reminder-done':
+        removeReminder(actionElement.dataset.reminderId, 'done');
+        break;
+
+      case 'reminder-delete':
+        removeReminder(actionElement.dataset.reminderId, 'delete');
         break;
 
       case 'go-settings':
@@ -2026,6 +2698,12 @@
     } else if (form.id === 'profile-form') {
       event.preventDefault();
       handleProfileSubmit(form);
+    } else if (form.dataset.clockForm === 'pomodoro-custom') {
+      event.preventDefault();
+      handlePomodoroCustomSubmit(form);
+    } else if (form.dataset.clockForm === 'reminder') {
+      event.preventDefault();
+      handleReminderSubmit(form);
     }
   });
 
@@ -2112,4 +2790,8 @@
 
   applyTheme();
   renderApp();
+  startClockLoop();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) clockTick();
+  });
 })();
